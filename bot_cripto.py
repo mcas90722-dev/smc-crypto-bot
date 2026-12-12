@@ -162,6 +162,7 @@ def obtener_velas_cripto_ctrader(
       client.send(auth_acc)
 
     elif msg.payloadType == ProtoOAAccountAuthRes().payloadType:
+      print("Cuenta cTrader autenticada correctamente.")
       sym_req = ProtoOASymbolsListReq()
       sym_req.ctidTraderAccountId = account_id
       sym_req.includeArchivedSymbols = False
@@ -169,11 +170,20 @@ def obtener_velas_cripto_ctrader(
 
     elif msg.payloadType == ProtoOASymbolsListRes().payloadType:
       res = Protobuf.extract(msg)
+      encontrados = []
+      muestra = []
       for sym in res.symbol:
         nombre = getattr(sym, "symbolName", "")
+        if len(muestra) < 15:
+          muestra.append(nombre)
+        if any(k in nombre.upper() for k in ("BTC", "ETH", "SOL", "BNB", "CRYPTO")):
+          encontrados.append(f"{nombre}(id={sym.symbolId})")
         if nombre in simbolos_digits:
           pendientes.append((nombre, "1h", int(sym.symbolId)))
           pendientes.append((nombre, "15m", int(sym.symbolId)))
+      print("Símbolos cripto detectados en cuenta demo:", encontrados)
+      if not encontrados:
+        print("Muestra de primeros 15 símbolos de la cuenta:", muestra)
       pedir_tanda()
 
     elif msg.payloadType == ProtoOAGetTrendbarsRes().payloadType:
@@ -182,7 +192,9 @@ def obtener_velas_cripto_ctrader(
       tf_label = str(actual_ctx.get("tf", ""))
       if nombre and tf_label:
         digits = simbolos_digits[nombre]
-        resultados[nombre][tf_label] = trendbars_a_dataframe(list(res.trendbar), digits=digits)
+        df_bars = trendbars_a_dataframe(list(res.trendbar), digits=digits)
+        print(f"Velas recibidas {nombre} [{tf_label}]: {len(df_bars)} filas")
+        resultados[nombre][tf_label] = df_bars
       pedir_tanda()
 
   def on_connected(_client) -> None:
