@@ -4,7 +4,7 @@ import json
 import os
 from zoneinfo import ZoneInfo
 
-from ctrader_open_api import Client, EndPoints, Protobuf
+from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
 from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoHeartbeatEvent
 from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAAccountAuthReq,
@@ -114,7 +114,7 @@ def obtener_velas_cripto_ctrader(
     raise RuntimeError("Faltan credenciales o secretos de cTrader Open API.")
 
   account_id = int(CTRADER_ACCOUNT_ID)
-  client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol=True)
+  client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
   resultados: dict[str, dict[str, pd.DataFrame]] = {s: {} for s in simbolos_digits}
   pendientes: list[tuple[str, str, int]] = []
   actual_ctx: dict[str, object] = {}
@@ -430,4 +430,3 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-                                               
