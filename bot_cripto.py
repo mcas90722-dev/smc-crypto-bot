@@ -14,10 +14,13 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAErrorRes,
     ProtoOAGetTrendbarsReq,
     ProtoOAGetTrendbarsRes,
+    ProtoOANewOrderReq,
     ProtoOASymbolsListReq,
     ProtoOASymbolsListRes,
 )
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+    ProtoOAOrderType,
+    ProtoOATradeSide,
     ProtoOATrendbarPeriod,
 )
 from google import genai
@@ -35,18 +38,19 @@ CST = ZoneInfo("America/Mexico_City")
 BLOQUEO_MANANA_INICIO = time(7, 0)
 BLOQUEO_MANANA_FIN = time(10, 30)
 
+# Ajusta volume_units según el mínimo de tu cuenta demo en Pepperstone
 CRIPTO_CONFIG = {
-    "BTCUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
-    "ETHUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
-    "SOLUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 3},
-    "BNBUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
+    "BTCUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2, "volume_units": 100},
+    "ETHUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2, "volume_units": 100},
+    "SOLUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 3, "volume_units": 100},
+    "BNBUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2, "volume_units": 100},
 }
 
 CONFIDENCE_MINIMA = 75
 MODELO_IA = "gemini-2.5-flash"
-EJECUTAR_ORDENES_DEMO = False
+EJECUTAR_ORDENES_DEMO = True
 
-# Secretos desde GitHub Actions (limpiados por si hubo espacio al copiar)
+# Secretos desde GitHub Actions
 CTRADER_APP_ID = os.environ.get("CTRADER_APP_ID", "").strip()
 CTRADER_CLIENT_ID = os.environ.get("CTRADER_CLIENT_ID", "").strip()
 CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
@@ -70,7 +74,7 @@ class SetupCripto:
 
 
 # ==============================================================================
-# 2. CTRADER OPEN API: VELAS 1H Y 15M -> OPEN, HIGH, LOW, CLOSE
+# 2. CTRADER OPEN API: VELAS 1H Y 15M + EJECUCIÓN DEMO
 # ==============================================================================
 def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
   filas = []
@@ -106,10 +110,39 @@ def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
   return df[["open", "high", "low", "close"]]
 
 
-def obtener_velas_cripto_ctrader(
+def enviar_orden_ctrader(
+    client,
+    account_id: int,
+    symbol_id: int,
+    symbol: str,
+    action: str,
+    volume_units: int,
+    sl: float,
+    tp: float,
+) -> str:
+  if not EJECUTAR_ORDENES_DEMO:
+    return f"Modo preparación (orden {action} en {symbol} no enviada a demo {account_id})"
+
+  lado = ProtoOATradeSide.BUY if action == "BUY" else ProtoOATradeSide.SELL
+  req = ProtoOANewOrderReq()
+  req.ctidTraderAccountId = account_id
+  req.symbolId = symbol_id
+  req.orderType = ProtoOAOrderType.MARKET
+  req.tradeSide = lado
+  req.volume = int(volume_units)
+  req.stopLoss = float(sl)
+  req.takeProfit = float(tp)
+  client.send(req)
+  return (
+      f"Orden {action} en {symbol} enviada a demo {account_id} "
+      f"(vol={volume_units}, SL={sl}, TP={tp})"
+  )
+
+
+def ejecutar_flujo_cripto_ctrader(
     simbolos_digits: dict[str, int],
-    timeout_seg: int = 35,
-) -> dict[str, tuple[pd.DataFrame, pd.DataFrame]]:
+    timeout_seg: int = 40,
+) -> tuple[dict[str, tuple[pd.DataFrame, pd.DataFrame]], dict[str, int], object | None, int]:
   client_id_efectivo = CTRADER_CLIENT_ID or CTRADER_APP_ID
   if (
       not client_id_efectivo
@@ -124,6 +157,7 @@ def obtener_velas_cripto_ctrader(
       EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol
   )
   resultados: dict[str, dict[str, pd.DataFrame]] = {s: {} for s in simbolos_digits}
+  symbol_ids: dict[str, int] = {}
   pendientes: list[tuple[str, str, int]] = []
   actual_ctx: dict[str, object] = {}
   finalizado = False
@@ -189,21 +223,15 @@ def obtener_velas_cripto_ctrader(
     elif msg.payloadType == ProtoOASymbolsListRes().payloadType:
       res = Protobuf.extract(msg)
       encontrados = []
-      muestra = []
       for sym in res.symbol:
         nombre = getattr(sym, "symbolName", "")
-        if len(muestra) < 15:
-          muestra.append(nombre)
-        if any(
-            k in nombre.upper() for k in ("BTC", "ETH", "SOL", "BNB", "CRYPTO")
-        ):
-          encontrados.append(f"{nombre}(id={sym.symbolId})")
         if nombre in simbolos_digits:
-          pendientes.append((nombre, "1h", int(sym.symbolId)))
-          pendientes.append((nombre, "15m", int(sym.symbolId)))
+          sym_id = int(sym.symbolId)
+          symbol_ids[nombre] = sym_id
+          encontrados.append(f"{nombre}(id={sym_id})")
+          pendientes.append((nombre, "1h", sym_id))
+          pendientes.append((nombre, "15m", sym_id))
       print("Símbolos cripto detectados en cuenta demo:", encontrados)
-      if not encontrados:
-        print("Muestra de primeros 15 símbolos de la cuenta:", muestra)
       pedir_tanda()
 
     elif msg.payloadType == ProtoOAGetTrendbarsRes().payloadType:
@@ -236,7 +264,7 @@ def obtener_velas_cripto_ctrader(
   for s, data in resultados.items():
     if "1h" in data and "15m" in data:
       salida[s] = (data["1h"], data["15m"])
-  return salida
+  return salida, symbol_ids, client, account_id
 
 
 # ==============================================================================
@@ -414,15 +442,13 @@ def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
     }
 
 
-def enviar_orden_demo(
-    symbol: str, action: str, sl: float, tp: float, riesgo_pct: float
+def validar_y_actuar_cripto(
+    setup: SetupCripto,
+    decision: dict,
+    symbol_id: int | None,
+    client,
+    account_id: int,
 ) -> str:
-  if not EJECUTAR_ORDENES_DEMO:
-    return f"Modo preparación (orden no enviada a demo {CTRADER_ACCOUNT_ID})"
-  return f"Orden {action} en {symbol} enviada a demo {CTRADER_ACCOUNT_ID}"
-
-
-def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   cfg = CRIPTO_CONFIG[setup.symbol]
   action = decision.get("action", "WAIT")
   confidence = int(decision.get("confidence", 0) or 0)
@@ -441,9 +467,20 @@ def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   ):
     return f"[BOT-CRIPTO] {setup.symbol} [WAIT] ({confidence}%): {reason}"
 
-  estado_orden = enviar_orden_demo(
-      setup.symbol, action, float(sl), float(tp), cfg["riesgo_pct"]
-  )
+  if symbol_id is None:
+    estado_orden = f"Sin symbolId para {setup.symbol}; orden no enviada"
+  else:
+    estado_orden = enviar_orden_ctrader(
+        client=client,
+        account_id=account_id,
+        symbol_id=symbol_id,
+        symbol=setup.symbol,
+        action=action,
+        volume_units=cfg["volume_units"],
+        sl=float(sl),
+        tp=float(tp),
+    )
+
   return (
       f"[BOT-CRIPTO] SEÑAL {action} en {setup.symbol} (Confianza: {confidence}%)\n"
       f"1h: {setup.sesgo_1h} (Zona limpia) | 15m: {setup.reaccion_15m} | EMA50: {setup.ema50_15m}\n"
@@ -471,7 +508,9 @@ def main() -> None:
     return
 
   simbolos_digits = {s: cfg["digits"] for s, cfg in CRIPTO_CONFIG.items()}
-  velas_por_simbolo = obtener_velas_cripto_ctrader(simbolos_digits)
+  velas_por_simbolo, symbol_ids, client, account_id = ejecutar_flujo_cripto_ctrader(
+      simbolos_digits
+  )
 
   for symbol, cfg in CRIPTO_CONFIG.items():
     if symbol not in velas_por_simbolo:
@@ -485,7 +524,9 @@ def main() -> None:
       continue
 
     decision = consultar_ia_cripto(setup, cfg["rr_minimo"])
-    resultado = validar_y_actuar_cripto(setup, decision)
+    resultado = validar_y_actuar_cripto(
+        setup, decision, symbol_ids.get(symbol), client, account_id
+    )
     print(resultado)
     if "SEÑAL " in resultado:
       notificar_telegram(resultado)
@@ -493,4 +534,4 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-        
+
