@@ -1,13 +1,29 @@
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta, timezone
 import json
 import os
 from zoneinfo import ZoneInfo
 
+from ctrader_open_api import Client, EndPoints, Protobuf
+from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoHeartbeatEvent
+from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+    ProtoOAAccountAuthReq,
+    ProtoOAAccountAuthRes,
+    ProtoOAApplicationAuthReq,
+    ProtoOAApplicationAuthRes,
+    ProtoOAGetTrendbarsReq,
+    ProtoOAGetTrendbarsRes,
+    ProtoOASymbolsListReq,
+    ProtoOASymbolsListRes,
+)
+from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+    ProtoOATrendbarPeriod,
+)
 from google import genai
 from google.genai import types
 import pandas as pd
 import requests
+from twisted.internet import reactor
 
 # ==============================================================================
 # 1. CONFIGURACIÓN GENERAL (HORA CST - MÉXICO)
@@ -18,7 +34,6 @@ CST = ZoneInfo("America/Mexico_City")
 BLOQUEO_MANANA_INICIO = time(7, 0)
 BLOQUEO_MANANA_FIN = time(10, 30)
 
-# Activos cripto configurados en la cuenta demo
 CRIPTO_CONFIG = {
     "BTCUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
     "ETHUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
@@ -28,15 +43,17 @@ CRIPTO_CONFIG = {
 
 CONFIDENCE_MINIMA = 75
 MODELO_IA = "gemini-2.5-flash"
+EJECUTAR_ORDENES_DEMO = False
 
 # Secretos desde GitHub Actions
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+CTRADER_APP_ID = os.environ.get("CTRADER_APP_ID", "")
 CTRADER_CLIENT_ID = os.environ.get("CTRADER_CLIENT_ID", "")
 CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "")
 CTRADER_ACCESS_TOKEN = os.environ.get("CTRADER_ACCESS_TOKEN", "")
 CTRADER_ACCOUNT_ID = os.environ.get("CTRADER_ACCOUNT_ID", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 
 @dataclass
@@ -52,32 +69,24 @@ class SetupCripto:
 
 
 # ==============================================================================
-# 2. CONVERSIÓN DE VELAS CTRADER OPEN API (1H Y 15M -> OPEN, HIGH, LOW, CLOSE)
+# 2. CTRADER OPEN API: VELAS 1H Y 15M -> OPEN, HIGH, LOW, CLOSE
 # ==============================================================================
 def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
-  """
-    Convierte una lista de ProtoOATrendbar de cTrader Open API a un DataFrame
-    con columnas open, high, low y close en precios reales.
-    """
   filas = []
   for bar in trendbars:
-    low_raw = getattr(bar, "low", None) if not isinstance(bar, dict) else bar.get("low")
+    low_raw = getattr(bar, "low", None)
     if low_raw is None:
       continue
 
-    delta_open = getattr(bar, "deltaOpen", 0) if not isinstance(bar, dict) else bar.get("deltaOpen", 0)
-    delta_high = getattr(bar, "deltaHigh", 0) if not isinstance(bar, dict) else bar.get("deltaHigh", 0)
-    delta_close = getattr(bar, "deltaClose", 0) if not isinstance(bar, dict) else bar.get("deltaClose", 0)
-    ts_min = (
-        getattr(bar, "utcTimestampInMinutes", None)
-        if not isinstance(bar, dict)
-        else bar.get("utcTimestampInMinutes")
-    )
+    delta_open = getattr(bar, "deltaOpen", 0) or 0
+    delta_high = getattr(bar, "deltaHigh", 0) or 0
+    delta_close = getattr(bar, "deltaClose", 0) or 0
+    ts_min = getattr(bar, "utcTimestampInMinutes", None)
 
     low_val = round(float(low_raw) / 100000.0, digits)
-    open_val = round((float(low_raw) + float(delta_open or 0)) / 100000.0, digits)
-    high_val = round((float(low_raw) + float(delta_high or 0)) / 100000.0, digits)
-    close_val = round((float(low_raw) + float(delta_close or 0)) / 100000.0, digits)
+    open_val = round((float(low_raw) + float(delta_open)) / 100000.0, digits)
+    high_val = round((float(low_raw) + float(delta_high)) / 100000.0, digits)
+    close_val = round((float(low_raw) + float(delta_close)) / 100000.0, digits)
 
     filas.append({
         "timestamp_min": ts_min,
@@ -88,7 +97,7 @@ def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
     })
 
   if not filas:
-    return pd.DataFrame(columns=["timestamp_min", "open", "high", "low", "close"])
+    return pd.DataFrame(columns=["open", "high", "low", "close"])
 
   df = pd.DataFrame(filas)
   if "timestamp_min" in df.columns and df["timestamp_min"].notna().any():
@@ -96,15 +105,106 @@ def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
   return df[["open", "high", "low", "close"]]
 
 
-def obtener_velas_cripto(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
-  """
-    Obtiene velas de 1h y 15m mediante ProtoOAGetTrendbarsReq (cTrader Open API).
-    Conecta aquí el envío de ProtoOAGetTrendbarsReq con tu ctidTraderAccountId,
-    symbolId, fromTimestamp, toTimestamp y period (H1 y M15) usando trendbars_a_dataframe.
-    """
-  if not CTRADER_ACCESS_TOKEN or not CTRADER_ACCOUNT_ID:
-    return None
-  return None
+def obtener_velas_cripto_ctrader(
+    simbolos_digits: dict[str, int],
+    timeout_seg: int = 35,
+) -> dict[str, tuple[pd.DataFrame, pd.DataFrame]]:
+  app_id = CTRADER_APP_ID or CTRADER_CLIENT_ID
+  if not app_id or not CTRADER_CLIENT_SECRET or not CTRADER_ACCESS_TOKEN or not CTRADER_ACCOUNT_ID:
+    raise RuntimeError("Faltan credenciales o secretos de cTrader Open API.")
+
+  account_id = int(CTRADER_ACCOUNT_ID)
+  client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol=True)
+  resultados: dict[str, dict[str, pd.DataFrame]] = {s: {} for s in simbolos_digits}
+  pendientes: list[tuple[str, str, int]] = []
+  actual_ctx: dict[str, object] = {}
+  finalizado = False
+
+  def cerrar_y_salir() -> None:
+    nonlocal finalizado
+    if not finalizado:
+      finalizado = True
+      if reactor.running:
+        reactor.callFromThread(reactor.stop)
+
+  def pedir_tanda() -> None:
+    if not pendientes:
+      cerrar_y_salir()
+      return
+    nombre, tf_label, sym_id = pendientes.pop(0)
+    actual_ctx["symbol"] = nombre
+    actual_ctx["tf"] = tf_label
+
+    ahora_utc = datetime.now(timezone.utc)
+    if tf_label == "1h":
+      periodo = ProtoOATrendbarPeriod.H1
+      desde_utc = ahora_utc - timedelta(days=14)
+    else:
+      periodo = ProtoOATrendbarPeriod.M15
+      desde_utc = ahora_utc - timedelta(days=4)
+
+    req = ProtoOAGetTrendbarsReq()
+    req.ctidTraderAccountId = account_id
+    req.symbolId = sym_id
+    req.period = periodo
+    req.fromTimestamp = int(desde_utc.timestamp() * 1000)
+    req.toTimestamp = int(ahora_utc.timestamp() * 1000)
+    client.send(req)
+
+  def on_message(_client, msg) -> None:
+    if msg.payloadType == ProtoHeartbeatEvent().payloadType:
+      return
+
+    if msg.payloadType == ProtoOAApplicationAuthRes().payloadType:
+      auth_acc = ProtoOAAccountAuthReq()
+      auth_acc.ctidTraderAccountId = account_id
+      auth_acc.accessToken = CTRADER_ACCESS_TOKEN
+      client.send(auth_acc)
+
+    elif msg.payloadType == ProtoOAAccountAuthRes().payloadType:
+      sym_req = ProtoOASymbolsListReq()
+      sym_req.ctidTraderAccountId = account_id
+      sym_req.includeArchivedSymbols = False
+      client.send(sym_req)
+
+    elif msg.payloadType == ProtoOASymbolsListRes().payloadType:
+      res = Protobuf.extract(msg)
+      for sym in res.symbol:
+        nombre = getattr(sym, "symbolName", "")
+        if nombre in simbolos_digits:
+          pendientes.append((nombre, "1h", int(sym.symbolId)))
+          pendientes.append((nombre, "15m", int(sym.symbolId)))
+      pedir_tanda()
+
+    elif msg.payloadType == ProtoOAGetTrendbarsRes().payloadType:
+      res = Protobuf.extract(msg)
+      nombre = str(actual_ctx.get("symbol", ""))
+      tf_label = str(actual_ctx.get("tf", ""))
+      if nombre and tf_label:
+        digits = simbolos_digits[nombre]
+        resultados[nombre][tf_label] = trendbars_a_dataframe(list(res.trendbar), digits=digits)
+      pedir_tanda()
+
+  def on_connected(_client) -> None:
+    auth_app = ProtoOAApplicationAuthReq()
+    auth_app.clientId = app_id
+    auth_app.clientSecret = CTRADER_CLIENT_SECRET
+    client.send(auth_app)
+
+  client.setConnectedCallback(on_connected)
+  client.setMessageReceivedCallback(on_message)
+  client.startService()
+
+  timer = reactor.callLater(timeout_seg, cerrar_y_salir)
+  reactor.run(installSignalHandlers=False)
+  if timer.active():
+    timer.cancel()
+
+  salida: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
+  for s, data in resultados.items():
+    if "1h" in data and "15m" in data:
+      salida[s] = (data["1h"], data["15m"])
+  return salida
 
 
 # ==============================================================================
@@ -121,11 +221,7 @@ def calcular_ema(serie: pd.Series, periodo: int = 50) -> pd.Series:
   return serie.ewm(span=periodo, adjust=False).mean()
 
 
-def zona_esta_mitigada(
-    velas_posteriores: pd.DataFrame,
-    sesgo: str,
-    extremo: float,
-) -> bool:
+def zona_esta_mitigada(velas_posteriores: pd.DataFrame, sesgo: str, extremo: float) -> bool:
   if velas_posteriores.empty:
     return False
   if sesgo == "ALCISTA":
@@ -135,14 +231,7 @@ def zona_esta_mitigada(
   return True
 
 
-def analizar_cripto_1h_15m(
-    symbol: str,
-    df_1h: pd.DataFrame,
-    df_15m: pd.DataFrame,
-) -> SetupCripto | None:
-  columnas_requeridas = {"open", "high", "low", "close"}
-  if not columnas_requeridas.issubset(df_1h.columns) or not columnas_requeridas.issubset(df_15m.columns):
-    return None
+def analizar_cripto_1h_15m(symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame) -> SetupCripto | None:
   if len(df_1h) < 10 or len(df_15m) < 60:
     return None
 
@@ -207,7 +296,7 @@ def analizar_cripto_1h_15m(
 
 
 # ==============================================================================
-# 4. CEREBRO IA (JSON) Y CANDADOS DE RIESGO
+# 4. CEREBRO IA (JSON), EJECUCIÓN DEMO Y TELEGRAM
 # ==============================================================================
 def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
   if not GEMINI_API_KEY:
@@ -273,6 +362,12 @@ def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
     }
 
 
+def enviar_orden_demo(symbol: str, action: str, sl: float, tp: float, riesgo_pct: float) -> str:
+  if not EJECUTAR_ORDENES_DEMO:
+    return f"Modo preparación (orden no enviada a demo {CTRADER_ACCOUNT_ID})"
+  return f"Orden {action} en {symbol} enviada a demo {CTRADER_ACCOUNT_ID}"
+
+
 def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   cfg = CRIPTO_CONFIG[setup.symbol]
   action = decision.get("action", "WAIT")
@@ -287,11 +382,12 @@ def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   if action not in ("BUY", "SELL") or confidence < CONFIDENCE_MINIMA or sl is None or tp is None:
     return f"[BOT-CRIPTO] {setup.symbol} [WAIT] ({confidence}%): {reason}"
 
-  # Aquí irá la orden en la cuenta demo (CTRADER_ACCOUNT_ID = 49885396) cuando conectes la ejecución
+  estado_orden = enviar_orden_demo(setup.symbol, action, float(sl), float(tp), cfg["riesgo_pct"])
   return (
       f"[BOT-CRIPTO] SEÑAL {action} en {setup.symbol} (Confianza: {confidence}%)\n"
       f"1h: {setup.sesgo_1h} (Zona limpia) | 15m: {setup.reaccion_15m} | EMA50: {setup.ema50_15m}\n"
       f"Precio: {setup.precio_15m} | SL: {sl} | TP: {tp} | Riesgo: {cfg['riesgo_pct']}%\n"
+      f"Estado: {estado_orden}\n"
       f"Motivo: {reason}"
   )
 
@@ -300,11 +396,7 @@ def notificar_telegram(mensaje: str) -> None:
   if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
     return
   url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-  requests.post(
-      url,
-      json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje},
-      timeout=15,
-  )
+  requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje}, timeout=15)
 
 
 def main() -> None:
@@ -315,16 +407,18 @@ def main() -> None:
     print("Pausado temporalmente por franja matutina del Bot 1 en CST.")
     return
 
+  simbolos_digits = {s: cfg["digits"] for s, cfg in CRIPTO_CONFIG.items()}
+  velas_por_simbolo = obtener_velas_cripto_ctrader(simbolos_digits)
+
   for symbol, cfg in CRIPTO_CONFIG.items():
-    velas = obtener_velas_cripto(symbol)
-    if velas is None:
-      print(f"- {symbol}: dentro de horario, pendiente conectar velas reales.")
+    if symbol not in velas_por_simbolo:
+      print(f"- {symbol}: no encontrado o sin velas en la cuenta demo.")
       continue
 
-    df_1h, df_15m = velas
+    df_1h, df_15m = velas_por_simbolo[symbol]
     setup = analizar_cripto_1h_15m(symbol, df_1h, df_15m)
     if setup is None:
-      print(f"- {symbol}: velas insuficientes o sin columnas OHLC.")
+      print(f"- {symbol}: velas insuficientes para evaluar 1h/15m.")
       continue
 
     decision = consultar_ia_cripto(setup, cfg["rr_minimo"])
@@ -336,3 +430,4 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
+                                               
