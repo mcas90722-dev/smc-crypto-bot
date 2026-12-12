@@ -11,6 +11,7 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAAccountAuthRes,
     ProtoOAApplicationAuthReq,
     ProtoOAApplicationAuthRes,
+    ProtoOAErrorRes,
     ProtoOAGetTrendbarsReq,
     ProtoOAGetTrendbarsRes,
     ProtoOASymbolsListReq,
@@ -155,7 +156,17 @@ def obtener_velas_cripto_ctrader(
     if msg.payloadType == ProtoHeartbeatEvent().payloadType:
       return
 
-    if msg.payloadType == ProtoOAApplicationAuthRes().payloadType:
+    if msg.payloadType == ProtoOAErrorRes().payloadType:
+      err = Protobuf.extract(msg)
+      print(
+          "Error cTrader:",
+          getattr(err, "errorCode", ""),
+          getattr(err, "description", ""),
+      )
+      cerrar_y_salir()
+
+    elif msg.payloadType == ProtoOAApplicationAuthRes().payloadType:
+      print("App cTrader autenticada.")
       auth_acc = ProtoOAAccountAuthReq()
       auth_acc.ctidTraderAccountId = account_id
       auth_acc.accessToken = CTRADER_ACCESS_TOKEN
@@ -442,3 +453,4 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
+    
