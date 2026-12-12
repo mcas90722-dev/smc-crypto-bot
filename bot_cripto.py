@@ -18,12 +18,12 @@ CST = ZoneInfo("America/Mexico_City")
 BLOQUEO_MANANA_INICIO = time(7, 0)
 BLOQUEO_MANANA_FIN = time(10, 30)
 
-# Activos cripto (3 a 4 pares principales)
+# Activos cripto configurados en la cuenta demo
 CRIPTO_CONFIG = {
-    "BTCUSDT": {"riesgo_pct": 0.5, "rr_minimo": 2.0},
-    "ETHUSDT": {"riesgo_pct": 0.5, "rr_minimo": 2.0},
-    "SOLUSDT": {"riesgo_pct": 0.5, "rr_minimo": 2.0},
-    "BNBUSDT": {"riesgo_pct": 0.5, "rr_minimo": 2.0},
+    "BTCUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
+    "ETHUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
+    "SOLUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 3},
+    "BNBUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2},
 }
 
 CONFIDENCE_MINIMA = 75
@@ -33,6 +33,10 @@ MODELO_IA = "gemini-2.5-flash"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+CTRADER_CLIENT_ID = os.environ.get("CTRADER_CLIENT_ID", "")
+CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "")
+CTRADER_ACCESS_TOKEN = os.environ.get("CTRADER_ACCESS_TOKEN", "")
+CTRADER_ACCOUNT_ID = os.environ.get("CTRADER_ACCOUNT_ID", "")
 
 
 @dataclass
@@ -48,7 +52,63 @@ class SetupCripto:
 
 
 # ==============================================================================
-# 2. FILTRO HORARIO Y ANÁLISIS TÉCNICO (1H -> 15M + EMA 50)
+# 2. CONVERSIÓN DE VELAS CTRADER OPEN API (1H Y 15M -> OPEN, HIGH, LOW, CLOSE)
+# ==============================================================================
+def trendbars_a_dataframe(trendbars: list, digits: int = 2) -> pd.DataFrame:
+  """
+    Convierte una lista de ProtoOATrendbar de cTrader Open API a un DataFrame
+    con columnas open, high, low y close en precios reales.
+    """
+  filas = []
+  for bar in trendbars:
+    low_raw = getattr(bar, "low", None) if not isinstance(bar, dict) else bar.get("low")
+    if low_raw is None:
+      continue
+
+    delta_open = getattr(bar, "deltaOpen", 0) if not isinstance(bar, dict) else bar.get("deltaOpen", 0)
+    delta_high = getattr(bar, "deltaHigh", 0) if not isinstance(bar, dict) else bar.get("deltaHigh", 0)
+    delta_close = getattr(bar, "deltaClose", 0) if not isinstance(bar, dict) else bar.get("deltaClose", 0)
+    ts_min = (
+        getattr(bar, "utcTimestampInMinutes", None)
+        if not isinstance(bar, dict)
+        else bar.get("utcTimestampInMinutes")
+    )
+
+    low_val = round(float(low_raw) / 100000.0, digits)
+    open_val = round((float(low_raw) + float(delta_open or 0)) / 100000.0, digits)
+    high_val = round((float(low_raw) + float(delta_high or 0)) / 100000.0, digits)
+    close_val = round((float(low_raw) + float(delta_close or 0)) / 100000.0, digits)
+
+    filas.append({
+        "timestamp_min": ts_min,
+        "open": open_val,
+        "high": high_val,
+        "low": low_val,
+        "close": close_val,
+    })
+
+  if not filas:
+    return pd.DataFrame(columns=["timestamp_min", "open", "high", "low", "close"])
+
+  df = pd.DataFrame(filas)
+  if "timestamp_min" in df.columns and df["timestamp_min"].notna().any():
+    df = df.sort_values("timestamp_min").reset_index(drop=True)
+  return df[["open", "high", "low", "close"]]
+
+
+def obtener_velas_cripto(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+  """
+    Obtiene velas de 1h y 15m mediante ProtoOAGetTrendbarsReq (cTrader Open API).
+    Conecta aquí el envío de ProtoOAGetTrendbarsReq con tu ctidTraderAccountId,
+    symbolId, fromTimestamp, toTimestamp y period (H1 y M15) usando trendbars_a_dataframe.
+    """
+  if not CTRADER_ACCESS_TOKEN or not CTRADER_ACCOUNT_ID:
+    return None
+  return None
+
+
+# ==============================================================================
+# 3. FILTRO HORARIO Y ANÁLISIS TÉCNICO (1H -> 15M + EMA 50)
 # ==============================================================================
 def esta_habilitado_horario_cripto(ahora_cst: datetime) -> bool:
   hora_actual = ahora_cst.time()
@@ -80,6 +140,9 @@ def analizar_cripto_1h_15m(
     df_1h: pd.DataFrame,
     df_15m: pd.DataFrame,
 ) -> SetupCripto | None:
+  columnas_requeridas = {"open", "high", "low", "close"}
+  if not columnas_requeridas.issubset(df_1h.columns) or not columnas_requeridas.issubset(df_15m.columns):
+    return None
   if len(df_1h) < 10 or len(df_15m) < 60:
     return None
 
@@ -130,28 +193,21 @@ def analizar_cripto_1h_15m(
   else:
     reaccion_15m = "SIN_CONFIRMACION"
 
+  digits = CRIPTO_CONFIG[symbol]["digits"]
   return SetupCripto(
       symbol=symbol,
       sesgo_1h=sesgo_1h,
       zona_limpia_1h=zona_limpia,
-      zona_borde=borde,
-      zona_extremo=extremo,
-      precio_15m=precio_15m,
-      ema50_15m=round(ema50_15m, 4),
+      zona_borde=round(borde, digits) if borde is not None else None,
+      zona_extremo=round(extremo, digits) if extremo is not None else None,
+      precio_15m=round(precio_15m, digits),
+      ema50_15m=round(ema50_15m, digits),
       reaccion_15m=reaccion_15m,
   )
 
 
-def obtener_velas_cripto(symbol: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
-  """
-    Conecta aquí la obtención de velas reales de 1h y 15m (cTrader Open API o testnet).
-    Mientras devuelva None, el bot verifica horarios sin lanzar errores.
-    """
-  return None
-
-
 # ==============================================================================
-# 3. CEREBRO IA (JSON) Y CANDADOS DE RIESGO
+# 4. CEREBRO IA (JSON) Y CANDADOS DE RIESGO
 # ==============================================================================
 def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
   if not GEMINI_API_KEY:
@@ -231,7 +287,7 @@ def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   if action not in ("BUY", "SELL") or confidence < CONFIDENCE_MINIMA or sl is None or tp is None:
     return f"[BOT-CRIPTO] {setup.symbol} [WAIT] ({confidence}%): {reason}"
 
-  # Aquí irá la llamada a ejecución demo cuando conectes la API
+  # Aquí irá la orden en la cuenta demo (CTRADER_ACCOUNT_ID = 49885396) cuando conectes la ejecución
   return (
       f"[BOT-CRIPTO] SEÑAL {action} en {setup.symbol} (Confianza: {confidence}%)\n"
       f"1h: {setup.sesgo_1h} (Zona limpia) | 15m: {setup.reaccion_15m} | EMA50: {setup.ema50_15m}\n"
@@ -268,7 +324,7 @@ def main() -> None:
     df_1h, df_15m = velas
     setup = analizar_cripto_1h_15m(symbol, df_1h, df_15m)
     if setup is None:
-      print(f"- {symbol}: velas insuficientes.")
+      print(f"- {symbol}: velas insuficientes o sin columnas OHLC.")
       continue
 
     decision = consultar_ia_cripto(setup, cfg["rr_minimo"])
@@ -280,4 +336,3 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-  
