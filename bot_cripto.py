@@ -46,15 +46,15 @@ CONFIDENCE_MINIMA = 75
 MODELO_IA = "gemini-2.5-flash"
 EJECUTAR_ORDENES_DEMO = False
 
-# Secretos desde GitHub Actions
-CTRADER_APP_ID = os.environ.get("CTRADER_APP_ID", "")
-CTRADER_CLIENT_ID = os.environ.get("CTRADER_CLIENT_ID", "")
-CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "")
-CTRADER_ACCESS_TOKEN = os.environ.get("CTRADER_ACCESS_TOKEN", "")
-CTRADER_ACCOUNT_ID = os.environ.get("CTRADER_ACCOUNT_ID", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Secretos desde GitHub Actions (limpiados por si hubo espacio al copiar)
+CTRADER_APP_ID = os.environ.get("CTRADER_APP_ID", "").strip()
+CTRADER_CLIENT_ID = os.environ.get("CTRADER_CLIENT_ID", "").strip()
+CTRADER_CLIENT_SECRET = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
+CTRADER_ACCESS_TOKEN = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
+CTRADER_ACCOUNT_ID = os.environ.get("CTRADER_ACCOUNT_ID", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 
 @dataclass
@@ -110,12 +110,19 @@ def obtener_velas_cripto_ctrader(
     simbolos_digits: dict[str, int],
     timeout_seg: int = 35,
 ) -> dict[str, tuple[pd.DataFrame, pd.DataFrame]]:
-  app_id = CTRADER_APP_ID or CTRADER_CLIENT_ID
-  if not app_id or not CTRADER_CLIENT_SECRET or not CTRADER_ACCESS_TOKEN or not CTRADER_ACCOUNT_ID:
+  client_id_efectivo = CTRADER_CLIENT_ID or CTRADER_APP_ID
+  if (
+      not client_id_efectivo
+      or not CTRADER_CLIENT_SECRET
+      or not CTRADER_ACCESS_TOKEN
+      or not CTRADER_ACCOUNT_ID
+  ):
     raise RuntimeError("Faltan credenciales o secretos de cTrader Open API.")
 
   account_id = int(CTRADER_ACCOUNT_ID)
-  client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
+  client = Client(
+      EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol
+  )
   resultados: dict[str, dict[str, pd.DataFrame]] = {s: {} for s in simbolos_digits}
   pendientes: list[tuple[str, str, int]] = []
   actual_ctx: dict[str, object] = {}
@@ -187,7 +194,9 @@ def obtener_velas_cripto_ctrader(
         nombre = getattr(sym, "symbolName", "")
         if len(muestra) < 15:
           muestra.append(nombre)
-        if any(k in nombre.upper() for k in ("BTC", "ETH", "SOL", "BNB", "CRYPTO")):
+        if any(
+            k in nombre.upper() for k in ("BTC", "ETH", "SOL", "BNB", "CRYPTO")
+        ):
           encontrados.append(f"{nombre}(id={sym.symbolId})")
         if nombre in simbolos_digits:
           pendientes.append((nombre, "1h", int(sym.symbolId)))
@@ -210,7 +219,7 @@ def obtener_velas_cripto_ctrader(
 
   def on_connected(_client) -> None:
     auth_app = ProtoOAApplicationAuthReq()
-    auth_app.clientId = app_id
+    auth_app.clientId = client_id_efectivo
     auth_app.clientSecret = CTRADER_CLIENT_SECRET
     client.send(auth_app)
 
@@ -244,7 +253,9 @@ def calcular_ema(serie: pd.Series, periodo: int = 50) -> pd.Series:
   return serie.ewm(span=periodo, adjust=False).mean()
 
 
-def zona_esta_mitigada(velas_posteriores: pd.DataFrame, sesgo: str, extremo: float) -> bool:
+def zona_esta_mitigada(
+    velas_posteriores: pd.DataFrame, sesgo: str, extremo: float
+) -> bool:
   if velas_posteriores.empty:
     return False
   if sesgo == "ALCISTA":
@@ -254,7 +265,9 @@ def zona_esta_mitigada(velas_posteriores: pd.DataFrame, sesgo: str, extremo: flo
   return True
 
 
-def analizar_cripto_1h_15m(symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame) -> SetupCripto | None:
+def analizar_cripto_1h_15m(
+    symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame
+) -> SetupCripto | None:
   if len(df_1h) < 10 or len(df_15m) < 60:
     return None
 
@@ -295,12 +308,24 @@ def analizar_cripto_1h_15m(symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFram
   ema50_15m = float(ultima_15m["ema50"])
   rango_vela = max(float(ultima_15m["high"]) - float(ultima_15m["low"]), 1e-9)
 
-  mecha_inferior = min(float(ultima_15m["open"]), float(ultima_15m["close"])) - float(ultima_15m["low"])
-  mecha_superior = float(ultima_15m["high"]) - max(float(ultima_15m["open"]), float(ultima_15m["close"]))
+  mecha_inferior = min(
+      float(ultima_15m["open"]), float(ultima_15m["close"])
+  ) - float(ultima_15m["low"])
+  mecha_superior = float(ultima_15m["high"]) - max(
+      float(ultima_15m["open"]), float(ultima_15m["close"])
+  )
 
-  if sesgo_1h == "ALCISTA" and precio_15m >= ema50_15m and (mecha_inferior / rango_vela) >= 0.35:
+  if (
+      sesgo_1h == "ALCISTA"
+      and precio_15m >= ema50_15m
+      and (mecha_inferior / rango_vela) >= 0.35
+  ):
     reaccion_15m = "RECHAZO_ALCISTA"
-  elif sesgo_1h == "BAJISTA" and precio_15m <= ema50_15m and (mecha_superior / rango_vela) >= 0.35:
+  elif (
+      sesgo_1h == "BAJISTA"
+      and precio_15m <= ema50_15m
+      and (mecha_superior / rango_vela) >= 0.35
+  ):
     reaccion_15m = "RECHAZO_BAJISTA"
   else:
     reaccion_15m = "SIN_CONFIRMACION"
@@ -372,7 +397,11 @@ def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
         ),
     )
     data = json.loads(resp.text)
-    if not isinstance(data, dict) or data.get("action") not in ("BUY", "SELL", "WAIT"):
+    if not isinstance(data, dict) or data.get("action") not in (
+        "BUY",
+        "SELL",
+        "WAIT",
+    ):
       raise ValueError("JSON inválido")
     return data
   except Exception as exc:
@@ -385,7 +414,9 @@ def consultar_ia_cripto(setup: SetupCripto, rr_minimo: float) -> dict:
     }
 
 
-def enviar_orden_demo(symbol: str, action: str, sl: float, tp: float, riesgo_pct: float) -> str:
+def enviar_orden_demo(
+    symbol: str, action: str, sl: float, tp: float, riesgo_pct: float
+) -> str:
   if not EJECUTAR_ORDENES_DEMO:
     return f"Modo preparación (orden no enviada a demo {CTRADER_ACCOUNT_ID})"
   return f"Orden {action} en {symbol} enviada a demo {CTRADER_ACCOUNT_ID}"
@@ -402,10 +433,17 @@ def validar_y_actuar_cripto(setup: SetupCripto, decision: dict) -> str:
   if not setup.zona_limpia_1h or setup.reaccion_15m == "SIN_CONFIRMACION":
     return f"[BOT-CRIPTO] {setup.symbol} [WAIT]: Sin zona limpia 1h o sin confirmación 15m/EMA50."
 
-  if action not in ("BUY", "SELL") or confidence < CONFIDENCE_MINIMA or sl is None or tp is None:
+  if (
+      action not in ("BUY", "SELL")
+      or confidence < CONFIDENCE_MINIMA
+      or sl is None
+      or tp is None
+  ):
     return f"[BOT-CRIPTO] {setup.symbol} [WAIT] ({confidence}%): {reason}"
 
-  estado_orden = enviar_orden_demo(setup.symbol, action, float(sl), float(tp), cfg["riesgo_pct"])
+  estado_orden = enviar_orden_demo(
+      setup.symbol, action, float(sl), float(tp), cfg["riesgo_pct"]
+  )
   return (
       f"[BOT-CRIPTO] SEÑAL {action} en {setup.symbol} (Confianza: {confidence}%)\n"
       f"1h: {setup.sesgo_1h} (Zona limpia) | 15m: {setup.reaccion_15m} | EMA50: {setup.ema50_15m}\n"
@@ -419,7 +457,9 @@ def notificar_telegram(mensaje: str) -> None:
   if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
     return
   url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-  requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje}, timeout=15)
+  requests.post(
+      url, json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje}, timeout=15
+  )
 
 
 def main() -> None:
@@ -453,4 +493,4 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-    
+        
