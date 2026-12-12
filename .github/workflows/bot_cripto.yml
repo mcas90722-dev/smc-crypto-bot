@@ -1,0 +1,22 @@
+name: Bot 2 - Cripto (Todos los dias CST)
+
+on:
+  schedule:
+    - cron: "20 0,2,4,6,8,10,12,18,20,22 * * *" # Cada 2h en UTC, evitando 13-16 UTC (franja matutina CST)
+  workflow_dispatch:
+
+jobs:
+  run-crypto-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install google-genai pandas requests
+      - run: python bot_cripto.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          
