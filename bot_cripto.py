@@ -38,6 +38,10 @@ CST = ZoneInfo("America/Mexico_City")
 BLOQUEO_MANANA_INICIO = time(7, 0)
 BLOQUEO_MANANA_FIN = time(10, 30)
 
+# Parámetros ajustables de estructura / confirmación
+LOOKBACK_1H = 12
+MECHA_MIN_RATIO = 0.22
+
 # Ajusta volume_units según el mínimo de tu cuenta demo en Pepperstone
 CRIPTO_CONFIG = {
     "BTCUSD": {"riesgo_pct": 0.5, "rr_minimo": 2.0, "digits": 2, "volume_units": 100},
@@ -48,7 +52,7 @@ CRIPTO_CONFIG = {
 
 CONFIDENCE_MINIMA = 75
 MODELO_IA = "gemini-2.5-flash"
-EJECUTAR_ORDENES_DEMO = True
+EJECUTAR_ORDENES_DEMO = True  # Pon False si solo quieres alertas sin operar en demo
 
 # Secretos desde GitHub Actions
 CTRADER_APP_ID = os.environ.get("CTRADER_APP_ID", "").strip()
@@ -282,9 +286,9 @@ def calcular_ema(serie: pd.Series, periodo: int = 50) -> pd.Series:
 
 
 def zona_esta_mitigada(
-    velas_posteriores: pd.DataFrame, sesgo: str, extremo: float
+    velas_posteriores: pd.DataFrame, sesgo: str, extremo: float | None
 ) -> bool:
-  if velas_posteriores.empty:
+  if extremo is None or velas_posteriores is None or velas_posteriores.empty:
     return False
   if sesgo == "ALCISTA":
     return bool((velas_posteriores["low"] <= extremo).any())
@@ -296,40 +300,52 @@ def zona_esta_mitigada(
 def analizar_cripto_1h_15m(
     symbol: str, df_1h: pd.DataFrame, df_15m: pd.DataFrame
 ) -> SetupCripto | None:
-  if len(df_1h) < 10 or len(df_15m) < 60:
+  if len(df_1h) < LOOKBACK_1H + 3 or len(df_15m) < 60:
+    print(f"[DIAG-CRIPTO] {symbol}: velas insuficientes (1h={len(df_1h)}, 15m={len(df_15m)}).")
     return None
 
   df_15m = df_15m.copy()
   df_15m["ema50"] = calcular_ema(df_15m["close"], 50)
 
   ultimo_cierre_1h = float(df_1h["close"].iloc[-1])
-  max_prev_1h = float(df_1h["high"].iloc[-6:-1].max())
-  min_prev_1h = float(df_1h["low"].iloc[-6:-1].min())
+  ventana_1h = df_1h.iloc[-(LOOKBACK_1H + 1):-1]
+  max_prev_1h = float(ventana_1h["high"].max())
+  min_prev_1h = float(ventana_1h["low"].min())
+
+  sesgo_1h = "NEUTRO"
+  borde: float | None = None
+  extremo: float | None = None
+  pos_base: int | None = None
 
   if ultimo_cierre_1h > max_prev_1h:
     sesgo_1h = "ALCISTA"
-    velas_opuestas = df_1h[df_1h["close"] < df_1h["open"]]
+    velas_previas = df_1h.iloc[:-1]
+    velas_opuestas = velas_previas[velas_previas["close"] < velas_previas["open"]]
     if velas_opuestas.empty:
+      print(f"[DIAG-CRIPTO] {symbol}: sesgo=ALCISTA sin vela base bajista.")
       return None
-    vela_base = velas_opuestas.iloc[-1]
+    idx_base = velas_opuestas.index[-1]
+    pos_base = int(df_1h.index.get_loc(idx_base))
+    vela_base = df_1h.iloc[pos_base]
     borde = float(vela_base["high"])
     extremo = float(vela_base["low"])
   elif ultimo_cierre_1h < min_prev_1h:
     sesgo_1h = "BAJISTA"
-    velas_opuestas = df_1h[df_1h["close"] > df_1h["open"]]
+    velas_previas = df_1h.iloc[:-1]
+    velas_opuestas = velas_previas[velas_previas["close"] > velas_previas["open"]]
     if velas_opuestas.empty:
+      print(f"[DIAG-CRIPTO] {symbol}: sesgo=BAJISTA sin vela base alcista.")
       return None
-    vela_base = velas_opuestas.iloc[-1]
+    idx_base = velas_opuestas.index[-1]
+    pos_base = int(df_1h.index.get_loc(idx_base))
+    vela_base = df_1h.iloc[pos_base]
     borde = float(vela_base["low"])
     extremo = float(vela_base["high"])
-  else:
-    sesgo_1h = "NEUTRO"
-    borde = None
-    extremo = None
 
   zona_limpia = False
-  if sesgo_1h in ("ALCISTA", "BAJISTA") and borde is not None and extremo is not None:
-    zona_limpia = not zona_esta_mitigada(df_1h.iloc[-2:], sesgo_1h, extremo)
+  if sesgo_1h in ("ALCISTA", "BAJISTA") and pos_base is not None:
+    velas_posteriores = df_1h.iloc[pos_base + 1:]
+    zona_limpia = not zona_esta_mitigada(velas_posteriores, sesgo_1h, extremo)
 
   ultima_15m = df_15m.iloc[-1]
   precio_15m = float(ultima_15m["close"])
@@ -342,23 +358,31 @@ def analizar_cripto_1h_15m(
   mecha_superior = float(ultima_15m["high"]) - max(
       float(ultima_15m["open"]), float(ultima_15m["close"])
   )
+  ratio_inf = mecha_inferior / rango_vela
+  ratio_sup = mecha_superior / rango_vela
 
   if (
       sesgo_1h == "ALCISTA"
       and precio_15m >= ema50_15m
-      and (mecha_inferior / rango_vela) >= 0.35
+      and ratio_inf >= MECHA_MIN_RATIO
   ):
     reaccion_15m = "RECHAZO_ALCISTA"
   elif (
       sesgo_1h == "BAJISTA"
       and precio_15m <= ema50_15m
-      and (mecha_superior / rango_vela) >= 0.35
+      and ratio_sup >= MECHA_MIN_RATIO
   ):
     reaccion_15m = "RECHAZO_BAJISTA"
   else:
     reaccion_15m = "SIN_CONFIRMACION"
 
   digits = CRIPTO_CONFIG[symbol]["digits"]
+  print(
+      f"[DIAG-CRIPTO] {symbol}: sesgo={sesgo_1h} zona_limpia={zona_limpia} "
+      f"reaccion={reaccion_15m} p15={precio_15m:.{digits}f} ema50={ema50_15m:.{digits}f} "
+      f"mech_inf={ratio_inf:.2f} mech_sup={ratio_sup:.2f}"
+  )
+
   return SetupCripto(
       symbol=symbol,
       sesgo_1h=sesgo_1h,
@@ -492,11 +516,16 @@ def validar_y_actuar_cripto(
 
 def notificar_telegram(mensaje: str) -> None:
   if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    print("[TELEGRAM] Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID.")
     return
-  url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-  requests.post(
-      url, json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje}, timeout=15
-  )
+  try:
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    resp = requests.post(
+        url, json={"chat_id": TELEGRAM_CHAT_ID, "text": mensaje}, timeout=15
+    )
+    print(f"[TELEGRAM] status={resp.status_code}")
+  except Exception as exc:
+    print(f"[TELEGRAM] Error al enviar: {exc}")
 
 
 def main() -> None:
@@ -534,4 +563,3 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-
